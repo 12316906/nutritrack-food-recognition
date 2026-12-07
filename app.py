@@ -17,7 +17,7 @@ from sklearn import metrics #Import scikit-learn metrics module for accuracy cal
 from sklearn.preprocessing import LabelEncoder
 import random
 import base64
-from ultralytics import YOLO
+import onnxruntime as ort
 import cv2
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -27,13 +27,28 @@ app.secret_key = os.environ.get('SECRET_KEY', 'honsproject')
 app.config['SEND_FILE_MAX_AGE_DEFAULT'] = 0
 app.jinja_env.globals.update(zip=zip)
 
-_yolo_model = None
+_ort_session = None
 
-def get_yolo_model(model_path):
-    global _yolo_model
-    if _yolo_model is None:
-        _yolo_model = YOLO(model_path)
-    return _yolo_model
+def get_ort_session(model_path):
+    global _ort_session
+    if _ort_session is None:
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = 1
+        so.inter_op_num_threads = 1
+        _ort_session = ort.InferenceSession(model_path, sess_options=so, providers=['CPUExecutionProvider'])
+    return _ort_session
+
+def _letterbox(img, new_shape=(640, 640)):
+    h, w = img.shape[:2]
+    r = min(new_shape[0] / h, new_shape[1] / w)
+    nw, nh = int(round(w * r)), int(round(h * r))
+    dw, dh = (new_shape[1] - nw) / 2, (new_shape[0] - nh) / 2
+    if (w, h) != (nw, nh):
+        img = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    top, bottom = int(round(dh - 0.1)), int(round(dh + 0.1))
+    left, right = int(round(dw - 0.1)), int(round(dw + 0.1))
+    img = cv2.copyMakeBorder(img, top, bottom, left, right, cv2.BORDER_CONSTANT, value=(114, 114, 114))
+    return img, r, (dw, dh)
 
 bf_meal = []
 onefood = []
@@ -84,15 +99,45 @@ def calculate_total_calories(class_label, count):
     return total_calories
 
 def detect_and_visualize(img, model_path, class_mapping, confidence_threshold=0.25):
-    model = get_yolo_model(model_path)
+    sess = get_ort_session(model_path)
+    input_meta = sess.get_inputs()[0]
+    _, _, in_h, in_w = input_meta.shape
 
-    results = model.predict(source=img, conf=confidence_threshold)
+    lb, ratio, (dw, dh) = _letterbox(img, (in_h, in_w))
+    blob = lb[:, :, ::-1].transpose(2, 0, 1).astype(np.float32) / 255.0
+    blob = np.expand_dims(blob, 0)
+
+    preds = sess.run(None, {input_meta.name: blob})[0][0].T
+    boxes_xywh = preds[:, :4]
+    scores_mat = preds[:, 4:]
+    class_ids = np.argmax(scores_mat, axis=1)
+    confs = scores_mat[np.arange(len(scores_mat)), class_ids]
+
+    mask = confs >= confidence_threshold
+    boxes_xywh = boxes_xywh[mask]
+    confs = confs[mask]
+    class_ids = class_ids[mask]
+
+    detections = []
+    confidences = []
+    classes = []
+    if len(boxes_xywh) > 0:
+        img_h, img_w = img.shape[:2]
+        xyxy = np.zeros_like(boxes_xywh)
+        xyxy[:, 0] = np.clip((boxes_xywh[:, 0] - boxes_xywh[:, 2] / 2 - dw) / ratio, 0, img_w)
+        xyxy[:, 1] = np.clip((boxes_xywh[:, 1] - boxes_xywh[:, 3] / 2 - dh) / ratio, 0, img_h)
+        xyxy[:, 2] = np.clip((boxes_xywh[:, 0] + boxes_xywh[:, 2] / 2 - dw) / ratio, 0, img_w)
+        xyxy[:, 3] = np.clip((boxes_xywh[:, 1] + boxes_xywh[:, 3] / 2 - dh) / ratio, 0, img_h)
+
+        nms_boxes = [[float(x1), float(y1), float(x2 - x1), float(y2 - y1)] for x1, y1, x2, y2 in xyxy]
+        idxs = cv2.dnn.NMSBoxes(nms_boxes, confs.tolist(), confidence_threshold, 0.7)
+        if len(idxs) > 0:
+            for idx in np.array(idxs).flatten():
+                detections.append([int(v) for v in xyxy[idx]])
+                confidences.append(float(confs[idx]))
+                classes.append(int(class_ids[idx]))
+
     detected_items = [0]*30
-    float_detections = results[0].boxes.xyxy.tolist()
-    detections = [[int(value) for value in detection] for detection in float_detections]
-    confidences = results[0].boxes.conf.tolist()
-    float_classes = results[0].boxes.cls.tolist()
-    classes = [int(value) for value in float_classes]
 
     total_calories = 0
     resized_img = cv2.resize(img, (800, 400))
@@ -171,9 +216,11 @@ def upload_file():
         return render_template('index1.html', error="")
 
     if file and allowed_file(file.filename):
-        img = cv2.imdecode(np.fromstring(file.read(), np.uint8), cv2.IMREAD_UNCHANGED)
+        img = cv2.imdecode(np.frombuffer(file.read(), np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            return render_template('index1.html', error="Could not decode uploaded image")
         
-        result_bytes, total_calories, items_with_calories = detect_and_visualize(img, os.path.join(BASE_DIR, "best.pt"), class_mapping)
+        result_bytes, total_calories, items_with_calories = detect_and_visualize(img, os.path.join(BASE_DIR, "best.onnx"), class_mapping)
         
         return render_template('index1.html', filename=f'data:image/jpg;base64,{base64.b64encode(result_bytes).decode()}', total_calories=total_calories, items_with_calories=items_with_calories, name=file.filename)
 
